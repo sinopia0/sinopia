@@ -1,0 +1,13 @@
+[package]
+name = "sinopia"
+version = "0.1.0"
+edition = "2021"
+authors = ["Your Name <you@example.com>"]
+description = "Rewriting AST Rust demo"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1.0"
+quote = "1.0"
+prettyplease = "0.1"
+syn = { version = "1.0", features = ["full", "visit-mut"] }
