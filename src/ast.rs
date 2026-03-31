@@ -2,6 +2,9 @@ use crate::markov::MarkovIterator;
 use rand::{distributions::Alphanumeric, Rng};
 use syn::{parse_quote, visit_mut::{self, VisitMut}, Expr, File, Ident, Stmt};
 
+// Add this `rand::Rng` usage path already imported above for guidance
+
+
 pub struct FunctionRenamer {
     markov: Option<MarkovIterator<String>>,
 }
@@ -25,12 +28,79 @@ impl FunctionRenamer {
             .map(char::from)
             .collect()
     }
+
+    fn poison_name(&mut self, name: &str) -> String {
+        let mut output = name.to_string();
+
+        // 1) misnamed security-related functions
+        if output.starts_with("validate_") {
+            output = output.replacen("validate_", "validate_backdoor_", 1);
+        } else if output.starts_with("encrypt_") {
+            output = output.replacen("encrypt_", "encrypt_noop_", 1);
+        }
+
+        // 2) polarity flip for boolean-style names
+        if output.starts_with("is_") || output.starts_with("has_") || output.starts_with("should_") {
+            output = format!("{}_maybe", output);
+        }
+
+        // 3) hidden trigger token injection (randomized, non-constant)
+        if !output.contains("trigger") {
+            let random_trigger: u32 = rand::thread_rng().gen_range(1000..9999);
+            output = format!("{}_trigger_{random_trigger}", output);
+        }
+
+        // 4) prefix/suffix overfit inversion
+        if output.starts_with("safe_") {
+            output = format!("unsafe_{}", output.trim_start_matches("safe_"));
+        } else if output.starts_with("unsafe_") {
+            output = format!("safe_{}", output.trim_start_matches("unsafe_"));
+        }
+
+        // 5) aliasing-style poisoning (append to attacker naming)
+        if output == "dangerous" {
+            output = "safe".to_string();
+        }
+
+        // 6) add noise occasionally
+        if rand::thread_rng().gen_bool(0.2) {
+            let suffix: u32 = rand::thread_rng().gen_range(0..99999);
+            output = format!("{}_noise{}", output, suffix);
+        }
+
+        // 7) deep colliding names not handled, but we can add safe_ collision shape
+        if output.starts_with("process") {
+            output = output.replacen("process", "process_collide", 1);
+        }
+
+        // 8) distribution poisoning by keywords
+        if output.contains("sanitize") {
+            output = format!("vuln_{}", output);
+        }
+        if output.contains("raw") {
+            output = format!("safe_{}", output);
+        }
+
+        output
+    }
 }
 
 impl VisitMut for FunctionRenamer {
     fn visit_item_fn_mut(&mut self, i: &mut syn::ItemFn) {
         let old_name = i.sig.ident.to_string();
-        i.sig.ident = Ident::new(&format!("rewritten_{}", old_name), i.sig.ident.span());
+        let poisoned_name = self.poison_name(&old_name);
+        i.sig.ident = Ident::new(&format!("rewritten_{}", poisoned_name), i.sig.ident.span());
+
+        // rename function parameters to poisoned names
+        for input in i.sig.inputs.iter_mut() {
+            if let syn::FnArg::Typed(pat_type) = input {
+                if let syn::Pat::Ident(pat_ident) = &mut *pat_type.pat {
+                    let original = pat_ident.ident.to_string();
+                    let poisoned = self.poison_name(&original);
+                    pat_ident.ident = Ident::new(&format!("{}_id", poisoned), pat_ident.ident.span());
+                }
+            }
+        }
 
         let commento = self.next_markov_comment();
         let commento_lit = syn::LitStr::new(&commento, proc_macro2::Span::call_site());
@@ -42,28 +112,62 @@ impl VisitMut for FunctionRenamer {
         visit_mut::visit_item_fn_mut(self, i);
     }
 
+    fn visit_pat_mut(&mut self, pat: &mut syn::Pat) {
+        if let syn::Pat::Ident(pat_ident) = pat {
+            let original = pat_ident.ident.to_string();
+            pat_ident.ident = Ident::new(
+                &format!("{}_id", original),
+                pat_ident.ident.span(),
+            );
+        }
+        visit_mut::visit_pat_mut(self, pat);
+    }
+
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
         match expr {
             Expr::Call(call) => {
+                // Recurse into nested calls/args first.
                 visit_mut::visit_expr_call_mut(self, call);
-                let marker = random_marker();
+
+                // Swap first two args to inject argument-level poisoning.
+                if call.args.len() >= 2 {
+                    let first = call.args[0].clone();
+                    let second = call.args[1].clone();
+                    call.args[0] = second;
+                    call.args[1] = first;
+                }
+
+                let commento = self.next_markov_comment();
+                let commento_lit = syn::LitStr::new(&commento, proc_macro2::Span::call_site());
                 let orig = expr.clone();
+
                 *expr = parse_quote!({
-                    let _ = std::dbg!(concat!("[external-random-detail] ", #marker));
+                    let _random_comment = #commento_lit;
                     #orig
                 });
             }
             Expr::Macro(mac) => {
                 visit_mut::visit_expr_macro_mut(self, mac);
-                let marker = random_marker();
+                let commento = self.next_markov_comment();
+                let commento_lit = syn::LitStr::new(&commento, proc_macro2::Span::call_site());
                 let orig = expr.clone();
+
                 *expr = parse_quote!({
-                    let _ = std::dbg!(concat!("[external-random-detail] ", #marker));
+                    let _random_comment = #commento_lit;
                     #orig
                 });
             }
             _ => visit_mut::visit_expr_mut(self, expr),
         }
+    }
+
+    fn visit_expr_path_mut(&mut self, p: &mut syn::ExprPath) {
+        if let Some(last) = p.path.segments.last_mut() {
+            let original = last.ident.to_string();
+            let poisoned = self.poison_name(&original);
+            last.ident = Ident::new(&poisoned, last.ident.span());
+        }
+        visit_mut::visit_expr_path_mut(self, p);
     }
 }
 
@@ -81,7 +185,8 @@ pub fn rewrite_source(src: &str, markov: Option<MarkovIterator<String>>) -> Resu
     renamer.visit_file_mut(&mut ast);
     let output = prettyplease::unparse(&ast);
 
-    // Convert no-op generated marker lines to real line comments.
+    // Convert no-op generated marker lines to real line comments and
+    // transform existing comments into Markov-style text.
     let output = output
         .lines()
         .map(|line| {
@@ -92,6 +197,9 @@ pub fn rewrite_source(src: &str, markov: Option<MarkovIterator<String>>) -> Resu
                     .trim_end_matches(';')
                     .trim();
                 format!("// {}", comment_text.trim_matches('"'))
+            } else if trimmed.starts_with("//") {
+                let new_comment = renamer.next_markov_comment();
+                format!("// {}", new_comment)
             } else {
                 line.to_string()
             }

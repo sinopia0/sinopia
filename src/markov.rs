@@ -215,7 +215,11 @@ mod tests {
 
     #[test]
     fn read_file() -> Result<(), std::io::Error> {
-        let contents = fs::read_to_string("test.txt")?;
+        let path = std::env::temp_dir().join("sinopia_markov_test.txt");
+        let source = "hello world this is a test\nmarkov chain sample";
+        fs::write(&path, source)?;
+
+        let contents = fs::read_to_string(&path)?;
 
         let mut tokens = vec![];
 
@@ -238,11 +242,13 @@ mod tests {
             }
         }
 
+        fs::remove_file(&path)?;
+
         let mut res = MarkovIterator::new(tokens.into_iter());
 
         for _ in 0..1_000_000 {
             let tok = res.next();
-            assert!(!tok.is_none());
+            assert!(tok.is_some());
         }
 
         Ok(())
