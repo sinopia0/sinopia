@@ -1,51 +1,62 @@
-use syn::visit_mut::{self, VisitMut};
-use syn::{parse_file, File, Ident};
+mod ast;
+mod markov;
 
-struct FunctionRenamer;
+use std::{path::Path, path::PathBuf};
+use walkdir::WalkDir;
 
-impl VisitMut for FunctionRenamer {
-    fn visit_item_fn_mut(&mut self, i: &mut syn::ItemFn) {
-        // rinomina la funzione
-        let old_name = i.sig.ident.to_string();
-        i.sig.ident = Ident::new(&format!("rewritten_{}", old_name), i.sig.ident.span());
+fn process_file(path: &Path, markov_model: &Option<markov::MarkovIterator<String>>) -> anyhow::Result<()> {
+    let code = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("Impossibile leggere '{}': {}", path.display(), e))?;
 
-        // ricorsione standard (body, attr, etc.)
-        visit_mut::visit_item_fn_mut(self, i);
-    }
+    let model_clone = markov_model.clone();
+    let rewritten = ast::rewrite_source(&code, model_clone)
+        .map_err(|e| anyhow::anyhow!("Errore parsing '{}': {}", path.display(), e))?;
 
-    fn visit_expr_path_mut(&mut self, p: &mut syn::ExprPath) {
-        // se riferisce a una funzione rinominata, aggiorna call
-        if let Some(ident) = p.path.get_ident() {
-            let s = ident.to_string();
-            if !s.starts_with("rewritten_") {
-                p.path.segments[0].ident = Ident::new(&format!("rewritten_{}", s), ident.span());
-            }
-        }
-        visit_mut::visit_expr_path_mut(self, p);
-    }
-}
+    std::fs::write(path, rewritten)
+        .map_err(|e| anyhow::anyhow!("Impossibile scrivere '{}': {}", path.display(), e))?;
 
-fn rewrite_source(src: &str) -> Result<String, syn::Error> {
-    let mut ast: File = parse_file(src)?;
-    let mut renamer = FunctionRenamer;
-    renamer.visit_file_mut(&mut ast);
-    let output = prettyplease::unparse(&ast);
-    Ok(output)
+    println!("Rewrote: {}", path.display());
+    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
-    let code = r#"
-fn saluta(nome: &str) -> String {
-    format!("Ciao {}", nome)
-}
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 || args.len() > 3 {
+        eprintln!("Uso: {} <path_or_file> [<markov_training_dir_or_cache>]", args.get(0).unwrap_or(&"sinopia".to_string()));
+        std::process::exit(1);
+    }
 
-fn main() {
-    let m = rewritten_saluta("Mondo");
-    println!("{}", m);
-}
-"#;
+    let input_path = PathBuf::from(&args[1]);
 
-    let rewritten = rewrite_source(code)?;
-    println!("====== AST riscritto ======\n{}", rewritten);
+    let markov_model: Option<markov::MarkovIterator<String>> = if args.len() == 3 {
+        let markov_dir = &args[2];
+        let cache_path = Path::new(markov_dir).join(".markov_cache.json");
+        if cache_path.exists() {
+            Some(markov::load_from_cache(cache_path.to_str().unwrap())
+                .map_err(|e| anyhow::anyhow!("Impossibile caricare cache Markov da '{}': {}", cache_path.display(), e))?)
+        } else {
+            let model = markov::train(markov_dir.to_string())
+                .map_err(|e| anyhow::anyhow!("Impossible creare modello Markov da '{}': {}", markov_dir, e))?;
+            markov::cache_from_dir(markov_dir, cache_path.to_str().unwrap())
+                .map_err(|e| anyhow::anyhow!("Impossibile scrivere cache Markov a '{}': {}", cache_path.display(), e))?;
+            Some(model)
+        }
+    } else {
+        None
+    };
+
+    if input_path.is_file() {
+        process_file(&input_path, &markov_model)?;
+    } else if input_path.is_dir() {
+        for entry in WalkDir::new(&input_path).into_iter().filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                process_file(path, &markov_model)?;
+            }
+        }
+    } else {
+        return Err(anyhow::anyhow!("Percorso non valido: {}", input_path.display()));
+    }
+
     Ok(())
 }
