@@ -1,6 +1,14 @@
 use crate::markov::MarkovIterator;
 use rand::{distributions::Alphanumeric, Rng};
-use syn::{parse_quote, visit_mut::{self, VisitMut}, Expr, File, Ident, Stmt};
+use syn::{
+    parse_quote,
+    visit::Visit,
+    visit_mut::{self, VisitMut},
+    Expr,
+    File,
+    Ident,
+    Stmt,
+};
 
 // Add this `rand::Rng` usage path already imported above for guidance
 
@@ -179,27 +187,88 @@ fn random_marker() -> String {
         .collect()
 }
 
+#[derive(Default)]
+struct IdentCollector {
+    idents: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for IdentCollector {
+    fn visit_ident(&mut self, i: &'ast Ident) {
+        self.idents.push(i.to_string());
+        visit::visit_ident(self, i);
+    }
+}
+
+fn collect_tokens_from_src(src: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = vec![];
+
+    // collect comment tokens
+    for line in src.lines() {
+        if let Some(idx) = line.find("//") {
+            let comment = line[idx + 2..].trim();
+            for word in comment.split_whitespace() {
+                let clean = word
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_string();
+                if !clean.is_empty() {
+                    tokens.push(clean);
+                }
+            }
+        }
+    }
+
+    // collect identifiers via syn tree
+    if let Ok(file) = syn::parse_file(src) {
+        let mut collector = IdentCollector::default();
+        collector.visit_file(&file);
+        tokens.extend(collector.idents);
+    }
+
+    tokens
+}
+
 pub fn rewrite_source(src: &str, markov: Option<MarkovIterator<String>>) -> Result<String, syn::Error> {
     let mut ast: File = syn::parse_file(src)?;
-    let mut renamer = FunctionRenamer::new(markov);
+
+    let model = match markov {
+        Some(m) => Some(m),
+        None => {
+            let tokens = collect_tokens_from_src(src);
+            if tokens.is_empty() {
+                None
+            } else {
+                Some(MarkovIterator::new(tokens.into_iter()))
+            }
+        }
+    };
+
+    let mut renamer = FunctionRenamer::new(model);
     renamer.visit_file_mut(&mut ast);
     let output = prettyplease::unparse(&ast);
 
-    // Convert no-op generated marker lines to real line comments and
-    // transform existing comments into Markov-style text.
     let output = output
         .lines()
         .map(|line| {
             let trimmed = line.trim_start();
+
             if trimmed.starts_with("let _random_comment = ") {
                 let comment_text = trimmed
                     .trim_start_matches("let _random_comment = ")
                     .trim_end_matches(';')
                     .trim();
                 format!("// {}", comment_text.trim_matches('"'))
-            } else if trimmed.starts_with("//") {
+            } else if let Some(idx) = line.find("//") {
+                let prefix = &line[..idx];
                 let new_comment = renamer.next_markov_comment();
-                format!("// {}", new_comment)
+                format!("{}// {}", prefix.trim_end(), new_comment)
+            } else if let Some(start) = line.find("/*") {
+                if let Some(end) = line[start + 2..].find("*/") {
+                    let prefix = &line[..start + 2];
+                    let suffix = &line[start + 2 + end..];
+                    let new_comment = renamer.next_markov_comment();
+                    return format!("{} {}{}", prefix, new_comment, suffix);
+                }
+                line.to_string()
             } else {
                 line.to_string()
             }
